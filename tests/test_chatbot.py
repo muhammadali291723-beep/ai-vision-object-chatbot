@@ -285,7 +285,7 @@ def test_security_level2_prompt_guardrail_and_engine(tmp_path: Path) -> None:
 
 
 def test_security_level3_ip_rate_limit_20m_10_images(tmp_path: Path) -> None:
-    assert extract_client_ip({"X-Forwarded-For": "203.0.113.5, 10.0.0.1"}, "127.0.0.1") == "203.0.113.5"
+    assert extract_client_ip({"X-Real-IP": "10.13.184.24", "X-Forwarded-For": "203.0.113.5, 10.13.184.24"}, "127.0.0.1") == "203.0.113.5"
 
     store = tmp_path / "ip_quota.json"
     tracker = IPRateTracker(max_images=10, window_seconds=20 * 60, store_path=store)
