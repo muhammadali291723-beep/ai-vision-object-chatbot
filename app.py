@@ -523,7 +523,7 @@ def main() -> None:
 
     # --- Main Header ---
     st.markdown(
-        """
+        f"""
         <div class="hero-card">
             <div class="hero-badge"><span class="status-dot"></span> AI Vision Ready &bull; Security Levels 1&ndash;3 Active</div>
             <h1 class="hero-title">AI Vision Object Detection Chatbot</h1>

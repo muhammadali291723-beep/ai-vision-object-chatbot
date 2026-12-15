@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import io
+import ipaddress
 import json
 import math
 from pathlib import Path
@@ -190,20 +191,30 @@ def extract_client_ip(
     headers: Optional[Mapping[str, Any]] = None,
     direct_ip: Optional[str] = None,
 ) -> str:
-    """Extract normalized client IP from proxy headers or direct socket address."""
+    """Extract normalized client IP from proxy headers, preferring public client IPs."""
+    candidates: List[str] = []
     if headers:
         lowered = {str(k).lower(): str(v).strip() for k, v in headers.items() if v}
-        for key in ("cf-connecting-ip", "true-client-ip", "x-real-ip", "x-forwarded-for"):
+        for key in ("cf-connecting-ip", "true-client-ip", "x-forwarded-for", "x-real-ip"):
             raw = lowered.get(key, "")
             if raw:
-                first = raw.split(",")[0].strip()
-                if first:
-                    return first[:64]
+                for part in raw.split(","):
+                    cleaned = part.strip()
+                    if cleaned:
+                        candidates.append(cleaned[:64])
 
     if direct_ip and str(direct_ip).strip():
-        return str(direct_ip).strip()[:64]
+        candidates.append(str(direct_ip).strip()[:64])
 
-    return "127.0.0.1"
+    for candidate in candidates:
+        try:
+            addr = ipaddress.ip_address(candidate)
+            if not (addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast):
+                return candidate
+        except ValueError:
+            continue
+
+    return candidates[0] if candidates else "127.0.0.1"
 
 
 def format_wait_time(seconds: int) -> str:
