@@ -19,6 +19,15 @@ from detector import (
     draw_detections,
 )
 from intent_ann import COCO_CLASSES, IntentANNClassifier
+from security import (
+    IPRateTracker,
+    RATE_LIMIT_MAX_IMAGES,
+    SUGGESTED_IMAGE_QUESTIONS,
+    extract_client_ip,
+    format_wait_time,
+    validate_image_bytes,
+    validate_user_prompt,
+)
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -239,6 +248,18 @@ def get_detector() -> ObjectDetector:
     return ObjectDetector(weights_path=YOLO_MODEL_PATH)
 
 
+@st.cache_resource
+def get_ip_tracker() -> IPRateTracker:
+    return IPRateTracker()
+
+
+def _get_client_ip() -> str:
+    ctx = getattr(st, "context", None)
+    headers = getattr(ctx, "headers", None) if ctx is not None else None
+    direct_ip = getattr(ctx, "ip_address", None) if ctx is not None else None
+    return extract_client_ip(headers=headers, direct_ip=direct_ip)
+
+
 def _discover_samples() -> Dict[str, Path]:
     """Discover local sample images bundled under samples/."""
     found: Dict[str, Path] = {}
@@ -292,15 +313,59 @@ def _render_detections_table(detections: List[Detection]) -> None:
     st.dataframe(rows, width="stretch", hide_index=True)
 
 
+def _append_blocked_turn(prompt_text: str, error_msg: str, level: int) -> None:
+    user_display = prompt_text.strip() if prompt_text.strip() else "Image upload attempt"
+    st.session_state.messages.append(
+        {
+            "role": "user",
+            "text": user_display,
+            "image": None,
+            "detections": None,
+            "intent": None,
+        }
+    )
+    st.session_state.messages.append(
+        {
+            "role": "assistant",
+            "text": f"🔒 **Security Level {level}:** {error_msg}",
+            "image": None,
+            "detections": None,
+            "intent": None,
+        }
+    )
+
+
 def _process_turn(
     engine: VisionChatEngine,
+    ip_tracker: IPRateTracker,
+    client_ip: str,
     prompt_text: str,
     uploaded_image: Image.Image | None,
     conf_threshold: float,
     high_recall: bool,
 ) -> None:
-    user_display = prompt_text.strip() if prompt_text.strip() else "Detect all objects in this image"
     new_image = uploaded_image is not None
+
+    # Level 2 guard before consuming any image quota or running models
+    guard = validate_user_prompt(prompt_text, new_image_uploaded=new_image)
+    if not guard.allowed:
+        _append_blocked_turn(prompt_text, guard.message, level=guard.level)
+        return
+
+    # Level 3 guard: enforce 10 images per 20 minutes per IP on every new image
+    if new_image:
+        allowed_ip, rate_status = ip_tracker.consume_image(client_ip)
+        if not allowed_ip:
+            wait_str = format_wait_time(rate_status.reset_seconds)
+            limit_msg = (
+                f"Sorry, I can't help you right now — IP limit reached "
+                f"(**{rate_status.limit} images per 20 minutes** for IP `{rate_status.ip}`). "
+                f"Please wait **{wait_str}** before uploading another image."
+            )
+            _append_blocked_turn(prompt_text, limit_msg, level=3)
+            return
+
+    user_display = prompt_text.strip() if prompt_text.strip() else "Detect all objects in this image"
 
     if uploaded_image is not None:
         st.session_state.active_image = uploaded_image
@@ -347,6 +412,9 @@ def main() -> None:
     classifier = get_classifier()
     detector = get_detector()
     engine = VisionChatEngine(classifier=classifier, detector=detector)
+    ip_tracker = get_ip_tracker()
+    client_ip = _get_client_ip()
+    rate_status = ip_tracker.get_status(client_ip)
 
     # --- Sidebar Controls & Model Diagnostics ---
     with st.sidebar:
@@ -373,17 +441,32 @@ def main() -> None:
         if samples:
             chosen_sample = st.selectbox("Select Demo Image", list(samples.keys()))
             if st.button("Load & Detect Sample", width="stretch"):
-                sample_img = Image.open(samples[chosen_sample]).convert("RGB")
-                _process_turn(
-                    engine,
-                    "Detect all objects in this image",
-                    sample_img,
-                    conf_threshold,
-                    high_recall,
-                )
+                raw_sample = samples[chosen_sample].read_bytes()
+                ok_img, sample_img, err_msg = validate_image_bytes(raw_sample, samples[chosen_sample].name)
+                if not ok_img or sample_img is None:
+                    _append_blocked_turn("Detect all objects in sample", err_msg, level=1)
+                else:
+                    _process_turn(
+                        engine,
+                        ip_tracker,
+                        client_ip,
+                        "Detect all objects in this image",
+                        sample_img,
+                        conf_threshold,
+                        high_recall,
+                    )
                 st.rerun()
         else:
             st.caption("Upload any image directly in the chat bar below.")
+
+        st.divider()
+        st.subheader("Security Levels (L1–L3)")
+        st.caption("**Level 1 (File):** Valid images only (`<= 10 MB`, pixel guard)")
+        st.caption("**Level 2 (Prompt):** Image-only questions (anti-crack active)")
+        st.caption(f"**Level 3 (IP):** `{rate_status.used} / {RATE_LIMIT_MAX_IMAGES}` images in `20 min`")
+        st.markdown(f"**Tracked IP:** `{client_ip}` (`{rate_status.remaining}` left)")
+        if rate_status.used > 0 and rate_status.reset_seconds > 0:
+            st.caption(f"Window resets in `{format_wait_time(rate_status.reset_seconds)}`")
 
         st.divider()
         st.subheader("ANN Intent Classifier")
@@ -442,10 +525,10 @@ def main() -> None:
     st.markdown(
         """
         <div class="hero-card">
-            <div class="hero-badge"><span class="status-dot"></span> AI Vision Ready &bull; 100% Local CPU</div>
+            <div class="hero-badge"><span class="status-dot"></span> AI Vision Ready &bull; Security Levels 1&ndash;3 Active</div>
             <h1 class="hero-title">AI Vision Object Detection Chatbot</h1>
             <p class="hero-sub">
-                Multi-Scale YOLOv8n ONNX Object Detector + MLP ANN Intent Router &mdash; Black &amp; Grey High-Contrast Interface
+                Multi-Scale YOLOv8n ONNX Object Detector + MLP ANN Intent Router &mdash; Image-Only Guard &amp; IP Quota ({rate_status.remaining}/{RATE_LIMIT_MAX_IMAGES} left)
             </p>
         </div>
         """,
@@ -475,30 +558,23 @@ def main() -> None:
                 ):
                     _render_detections_table(msg["detections"])
 
-    # --- Quick Action Chips when an image is loaded ---
-    if st.session_state.active_image is not None:
-        st.markdown("**Quick Follow-Up Prompts:**")
-        q_cols = st.columns(4)
-        quick_prompts = [
-            "Detect all objects",
-            "Count each object",
-            "Highest confidence object",
-            "Summarize image stats",
-        ]
-        for col, qp in zip(q_cols, quick_prompts):
-            if col.button(qp, width="stretch"):
-                st.session_state.pending_prompt = qp
-                st.rerun()
+    # --- Suggested Image-Related Questions (Always Available) ---
+    st.markdown("**Suggested Image Questions:**")
+    q_cols = st.columns(len(SUGGESTED_IMAGE_QUESTIONS))
+    for col, qp in zip(q_cols, SUGGESTED_IMAGE_QUESTIONS):
+        if col.button(qp, width="stretch"):
+            st.session_state.pending_prompt = qp
+            st.rerun()
 
     if st.session_state.pending_prompt:
         pending = st.session_state.pending_prompt
         st.session_state.pending_prompt = None
-        _process_turn(engine, pending, None, conf_threshold, high_recall)
+        _process_turn(engine, ip_tracker, client_ip, pending, None, conf_threshold, high_recall)
         st.rerun()
 
     # --- Unified Multimodal Chat Input ---
     submission: Any = st.chat_input(
-        "Attach an image and ask a question (e.g., 'Detect all objects', 'How many cars?')...",
+        "Attach an image and pick or type an image question (max 10 images / 20 min)...",
         accept_file=True,
         file_type=["png", "jpg", "jpeg", "webp", "bmp"],
     )
@@ -506,10 +582,16 @@ def main() -> None:
     if submission:
         prompt_text = getattr(submission, "text", "") or ""
         files = getattr(submission, "files", None) or []
-        uploaded_img: Image.Image | None = None
         if files:
-            uploaded_img = Image.open(files[0]).convert("RGB")
-        _process_turn(engine, prompt_text, uploaded_img, conf_threshold, high_recall)
+            raw_bytes = files[0].getvalue()
+            filename = getattr(files[0], "name", "")
+            ok_img, uploaded_img, err_msg = validate_image_bytes(raw_bytes, filename)
+            if not ok_img or uploaded_img is None:
+                _append_blocked_turn(prompt_text, err_msg, level=1)
+                st.rerun()
+            _process_turn(engine, ip_tracker, client_ip, prompt_text, uploaded_img, conf_threshold, high_recall)
+        else:
+            _process_turn(engine, ip_tracker, client_ip, prompt_text, None, conf_threshold, high_recall)
         st.rerun()
 
 

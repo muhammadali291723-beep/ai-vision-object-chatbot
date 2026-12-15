@@ -9,6 +9,7 @@ from PIL import Image
 
 from detector import Detection, DetectionResult, ObjectDetector, draw_detections
 from intent_ann import COCO_CLASSES, IntentANNClassifier, IntentPrediction
+from security import validate_user_prompt
 
 
 @dataclass
@@ -36,6 +37,16 @@ class VisionChatEngine:
         new_image_uploaded: bool = False,
         high_recall: bool = False,
     ) -> ChatTurnResponse:
+        guard = validate_user_prompt(prompt, new_image_uploaded=new_image_uploaded)
+        if not guard.allowed:
+            blocked_intent = IntentPrediction(
+                intent="blocked_security_l2",
+                confidence=1.0,
+                target_classes=(),
+                probabilities={"blocked_security_l2": 1.0},
+            )
+            return ChatTurnResponse(text=guard.message, intent_prediction=blocked_intent)
+
         prediction = self.classifier.predict(prompt)
 
         # Allow chat keywords to escalate to High-Recall tiled scan automatically
